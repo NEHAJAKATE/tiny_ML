@@ -11,18 +11,39 @@ import os
 
 
 class SimpleIKNetwork:
-    """Minimal neural network for IK (no external dependencies)"""
+    """Minimal neural network for IK (now auto-supports GPU via PyTorch if enabled)"""
     
     def __init__(self):
         self.weights = []
         self.biases = []
         self.trained = False
+        
+        # PyTorch GPU backend support
+        self.use_gpu = False
+        self.pt_weights = []
+        self.pt_biases = []
+        self.pt_x_mean = None
+        self.pt_x_std = None
+
+    def enable_gpu(self, dev):
+        """Build GPU/CPU tensors from NumPy weights"""
+        import torch
+        if not self.trained: return False
+        
+        self.use_gpu = True
+        self.pt_weights = [torch.tensor(w, dtype=torch.float32, device=dev) for w in self.weights]
+        self.pt_biases = [torch.tensor(b, dtype=torch.float32, device=dev) for b in self.biases]
+        if hasattr(self, 'x_mean'):
+            self.pt_x_mean = torch.tensor(self.x_mean, dtype=torch.float32, device=dev)
+        if hasattr(self, 'x_std'):
+            self.pt_x_std = torch.tensor(self.x_std, dtype=torch.float32, device=dev)
+        return True
     
     def relu(self, x):
         return np.maximum(0, x)
     
     def forward(self, x):
-        """Forward pass through network"""
+        """Forward pass through network (NumPy CPU fallback)"""
         if not self.trained:
             return None
         
@@ -32,6 +53,15 @@ class SimpleIKNetwork:
         
         # Output layer (no activation)
         a = a @ self.weights[-1] + self.biases[-1]
+        return a
+        
+    def forward_pt(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Batched GPU Forward Pass"""
+        import torch
+        a = x
+        for i in range(len(self.pt_weights) - 1):
+            a = torch.nn.functional.relu(torch.matmul(a, self.pt_weights[i]) + self.pt_biases[i])
+        a = torch.matmul(a, self.pt_weights[-1]) + self.pt_biases[-1]
         return a
     
     def predict(self, position, orientation):
@@ -84,6 +114,33 @@ class SimpleIKNetwork:
             return None, None
 
         q_clamped = np.clip(q_raw, JOINT_LIMITS[:, 0], JOINT_LIMITS[:, 1])
+        return q_raw, q_clamped
+        
+    def predict_with_seed_pt(self, position_b: "torch.Tensor", orientation_b: "torch.Tensor") -> tuple:
+        """
+        Batched GPU inference.
+        Args:
+            position_b: (B, 3) tensor
+            orientation_b: (B, 3, 3) tensor
+        Returns:
+            (q_raw: [B, 6], q_clamped: [B, 6])
+        """
+        import torch
+        if not self.use_gpu: return None, None
+        
+        B = position_b.shape[0]
+        ori_flat = orientation_b.reshape(B, 9)
+        x = torch.cat([position_b, ori_flat], dim=1) # (B, 12)
+        
+        if self.pt_x_mean is not None and self.pt_x_std is not None:
+            x = (x - self.pt_x_mean) / self.pt_x_std
+            
+        q_raw = self.forward_pt(x)
+        
+        from kinematics import JOINT_LIMITS
+        lims = torch.tensor(JOINT_LIMITS, dtype=torch.float32, device=x.device)
+        q_clamped = torch.max(torch.min(q_raw, lims[:, 1]), lims[:, 0])
+        
         return q_raw, q_clamped
     
     def train_from_data(self, data_file='ik_training_data.pkl', epochs=100):

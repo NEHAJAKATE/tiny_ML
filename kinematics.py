@@ -190,3 +190,179 @@ def log_SO3(R: np.ndarray) -> np.ndarray:
         return col * (np.pi / np.linalg.norm(col))
     f = theta / (2.0 * np.sin(theta))
     return f * np.array([R[2,1]-R[1,2], R[0,2]-R[2,0], R[1,0]-R[0,1]])
+
+
+# ============================================================================
+# GPU (PyTorch) Kinematics & Math Kernels
+# ============================================================================
+
+def _rotz_pt(theta: "torch.Tensor") -> "torch.Tensor":
+    import torch
+    # theta: (B,)
+    B = theta.shape[0]
+    dev = theta.device
+    dtype = theta.dtype
+    c, s = torch.cos(theta), torch.sin(theta)
+    T = torch.zeros((B, 4, 4), device=dev, dtype=dtype)
+    T[:, 0, 0] = c; T[:, 0, 1] = -s
+    T[:, 1, 0] = s; T[:, 1, 1] = c
+    T[:, 2, 2] = 1.0
+    T[:, 3, 3] = 1.0
+    return T
+
+def _roty_pt(theta: "torch.Tensor") -> "torch.Tensor":
+    import torch
+    B = theta.shape[0]
+    dev = theta.device
+    dtype = theta.dtype
+    c, s = torch.cos(theta), torch.sin(theta)
+    T = torch.zeros((B, 4, 4), device=dev, dtype=dtype)
+    T[:, 0, 0] = c;  T[:, 0, 2] = s
+    T[:, 1, 1] = 1.0
+    T[:, 2, 0] = -s; T[:, 2, 2] = c
+    T[:, 3, 3] = 1.0
+    return T
+
+def _rotx_pt(theta: "torch.Tensor") -> "torch.Tensor":
+    import torch
+    B = theta.shape[0]
+    dev = theta.device
+    dtype = theta.dtype
+    c, s = torch.cos(theta), torch.sin(theta)
+    T = torch.zeros((B, 4, 4), device=dev, dtype=dtype)
+    T[:, 0, 0] = 1.0
+    T[:, 1, 1] = c; T[:, 1, 2] = -s
+    T[:, 2, 1] = s; T[:, 2, 2] = c
+    T[:, 3, 3] = 1.0
+    return T
+
+def _trans_pt(x: float, y: float, z: float, B: int, dev: "torch.device", dtype: "torch.dtype") -> "torch.Tensor":
+    import torch
+    T = torch.eye(4, device=dev, dtype=dtype).unsqueeze(0).repeat(B, 1, 1)
+    T[:, 0, 3] = x
+    T[:, 1, 3] = y
+    T[:, 2, 3] = z
+    return T
+
+def forward_kinematics_pt(q: "torch.Tensor") -> "torch.Tensor":
+    """
+    Batched Forward Kinematics on GPU.
+    Args:
+        q: (B, 6) tensor of joint angles in radians.
+    Returns:
+        (B, 4, 4) tensor of homogeneous transformation matrices.
+    """
+    import torch
+    B = q.shape[0]
+    dev = q.device
+    dtype = q.dtype
+    
+    T_base = _trans_pt(0, 0, BASE_Z, B, dev, dtype)
+    R1 = _rotz_pt(q[:, 0])
+    T1 = _trans_pt(0, 0, D1, B, dev, dtype)
+    R2 = _roty_pt(q[:, 1])
+    T2 = _trans_pt(0, 0, L2, B, dev, dtype)
+    R3 = _roty_pt(q[:, 2])
+    T3 = _trans_pt(A3, 0, 0, B, dev, dtype)
+    R4 = _rotx_pt(q[:, 3])
+    T4 = _trans_pt(A4, 0, 0, B, dev, dtype)
+    R5 = _roty_pt(q[:, 4])
+    T5 = _trans_pt(A5, 0, 0, B, dev, dtype)
+    R6 = _rotx_pt(q[:, 5])
+
+    # BMM chain
+    T = torch.bmm(T_base, R1)
+    T = torch.bmm(T, T1)
+    T = torch.bmm(T, R2)
+    T = torch.bmm(T, T2)
+    T = torch.bmm(T, R3)
+    T = torch.bmm(T, T3)
+    T = torch.bmm(T, R4)
+    T = torch.bmm(T, T4)
+    T = torch.bmm(T, R5)
+    T = torch.bmm(T, T5)
+    T = torch.bmm(T, R6)
+    
+    return T
+
+def jacobian_numerical_pt(q: "torch.Tensor", eps: float = 1e-5) -> "torch.Tensor":
+    """
+    Batched 6x6 numerical Jacobian.
+    Args:
+        q: (B, 6) tensor
+    Returns:
+        (B, 6, 6) tensor of Jacobians
+    """
+    import torch
+    B = q.shape[0]
+    dev = q.device
+    dtype = q.dtype
+
+    T0 = forward_kinematics_pt(q)
+    R0_T = T0[:, :3, :3].transpose(1, 2)  # (B, 3, 3)
+
+    J = torch.zeros((B, 6, 6), device=dev, dtype=dtype)
+
+    for i in range(6):
+        q_p = q.clone(); q_p[:, i] += eps
+        q_m = q.clone(); q_m[:, i] -= eps
+        
+        T_p = forward_kinematics_pt(q_p)
+        T_m = forward_kinematics_pt(q_m)
+        
+        dp = (T_p[:, :3, 3] - T_m[:, :3, 3]) / (2.0 * eps)   # (B, 3)
+        dR = (T_p[:, :3, :3] - T_m[:, :3, :3]) / (2.0 * eps) # (B, 3, 3)
+        
+        Ro = torch.bmm(dR, R0_T) # (B, 3, 3)
+        omega = torch.stack([Ro[:, 2, 1], Ro[:, 0, 2], Ro[:, 1, 0]], dim=1) # (B, 3)
+        
+        J[:, :3, i] = dp
+        J[:, 3:, i] = omega
+        
+    return J
+
+def log_SO3_pt(R: "torch.Tensor") -> "torch.Tensor":
+    """
+    Batched Logarithmic map: returns rotation vector phi = axis * angle.
+    Args:
+        R: (B, 3, 3) rotation matrices
+    Returns:
+        (B, 3) rotation vectors
+    """
+    import torch
+    import numpy as np
+    B = R.shape[0]
+    dev = R.device
+    dtype = R.dtype
+
+    # trace(R) = R[:,0,0] + R[:,1,1] + R[:,2,2]
+    trace_R = R[:, 0, 0] + R[:, 1, 1] + R[:, 2, 2]
+    cos_theta = torch.clamp((trace_R - 1.0) / 2.0, -1.0, 1.0)
+    theta = torch.acos(cos_theta)
+
+    phi = torch.zeros((B, 3), device=dev, dtype=dtype)
+    
+    # Generic case: sin(theta) != 0
+    mask_gen = torch.abs(theta) >= 1e-8
+    f = torch.zeros(B, device=dev, dtype=dtype)
+    f[mask_gen] = theta[mask_gen] / (2.0 * torch.sin(theta[mask_gen]))
+    
+    phi[mask_gen, 0] = f[mask_gen] * (R[mask_gen, 2, 1] - R[mask_gen, 1, 2])
+    phi[mask_gen, 1] = f[mask_gen] * (R[mask_gen, 0, 2] - R[mask_gen, 2, 0])
+    phi[mask_gen, 2] = f[mask_gen] * (R[mask_gen, 1, 0] - R[mask_gen, 0, 1])
+    
+    # Singularity near pi (theta ~ pi)
+    mask_pi = torch.abs(theta - np.pi) < 1e-4
+    if mask_pi.any():
+        idx_pi = torch.nonzero(mask_pi).squeeze(-1)
+        for i in idx_pi:
+            r_mat = R[i]
+            diag = torch.diag(r_mat)
+            max_idx = torch.argmax(diag)
+            col = r_mat[:, max_idx].clone()
+            col[max_idx] += 1.0
+            norm = torch.norm(col)
+            if norm > 1e-8:
+                phi[i] = col * (np.pi / norm)
+                
+    return phi
